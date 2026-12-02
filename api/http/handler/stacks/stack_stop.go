@@ -25,7 +25,7 @@ import (
 // @security ApiKeyAuth
 // @security jwt
 // @param id path int true "Stack identifier"
-// @param endpointId query int true "Environment identifier"
+// @param endpointId query int true "Environment(Endpoint) identifier the stack belongs to"
 // @success 200 {object} portainer.Stack "Success"
 // @failure 400 "Invalid request"
 // @failure 403 "Permission denied"
@@ -58,6 +58,10 @@ func (handler *Handler) stackStop(w http.ResponseWriter, r *http.Request) *httpe
 	endpointID, err := request.RetrieveNumericQueryParameter(r, "endpointId", false)
 	if err != nil {
 		return httperror.BadRequest("Invalid query parameter: endpointId", err)
+	}
+
+	if httpErr := handler.authorizeStackActionEndpointID(securityContext, stack, portainer.EndpointID(endpointID)); httpErr != nil {
+		return httpErr
 	}
 
 	endpoint, err := handler.DataStore.Endpoint().Endpoint(portainer.EndpointID(endpointID))
@@ -102,7 +106,9 @@ func (handler *Handler) stackStop(w http.ResponseWriter, r *http.Request) *httpe
 		return httperror.Conflict("Stack deployment is in progress", errors.New("stack deployment is in progress"))
 	}
 
-	stopErr := handler.stopStack(r.Context(), securityContext.UserID, stack, endpoint)
+	// Detached from the request context so a client disconnect doesn't cut short
+	// an in-flight undeploy, matching stackStart's use of context.TODO().
+	stopErr := handler.stopStack(context.TODO(), securityContext.UserID, stack, endpoint)
 	if stopErr != nil {
 		if err := handler.DataStore.UpdateTx(func(tx dataservices.DataStoreTx) error {
 			stackutils.UpdateStackStatusFromUndeploymentResult(stack, stopErr)

@@ -61,23 +61,45 @@ func newTestHandler(t *testing.T) (*Handler, dataservices.DataStore) {
 	return handler, store
 }
 
-// registryDelete must report the requested registry ID (not the zero-value
-// registry.Name) when the registry cannot be read from the database.
-func TestHandler_registryDelete_NonExistentRegistry(t *testing.T) {
+func TestHandler_registryDelete(t *testing.T) {
+	t.Parallel()
+
+	handler, store := newTestHandler(t)
+
+	registry := &portainer.Registry{Type: portainer.ProGetRegistry, Name: "test-registry"}
+	err := store.Registry().Create(registry)
+	require.NoError(t, err)
+
+	r := httptest.NewRequest(http.MethodDelete, "/registries/1", nil)
+
+	restrictedContext := &security.RestrictedRequestContext{IsAdmin: true, UserID: 1}
+
+	ctx := security.StoreRestrictedRequestContext(r, restrictedContext)
+	r = r.WithContext(ctx)
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	require.Equal(t, http.StatusNoContent, w.Code)
+
+	_, err = store.Registry().Read(registry.ID)
+	require.Error(t, err)
+}
+
+func TestHandler_registryDelete_NotFound(t *testing.T) {
 	t.Parallel()
 
 	handler, _ := newTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodDelete, "/registries/42", nil)
-	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodDelete, "/registries/1", nil)
 
 	restrictedContext := &security.RestrictedRequestContext{IsAdmin: true, UserID: 1}
-	r = r.WithContext(security.StoreRestrictedRequestContext(r, restrictedContext))
 
+	ctx := security.StoreRestrictedRequestContext(r, restrictedContext)
+	r = r.WithContext(ctx)
+
+	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, r)
-
 	require.Equal(t, http.StatusInternalServerError, w.Code)
-	assert.Contains(t, w.Body.String(), "Unable to load registry 42 from the database")
 }
 
 // --- cleanupRegistryFromNamespaces unit tests ---

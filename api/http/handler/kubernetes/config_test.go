@@ -6,32 +6,61 @@ import (
 	"testing"
 
 	portainer "github.com/portainer/portainer/api"
+	"github.com/portainer/portainer/api/datastore"
+	"github.com/portainer/portainer/api/jwt"
 	"github.com/portainer/portainer/api/kubernetes"
+	"github.com/portainer/portainer/api/kubernetes/cli"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// A Host header containing bytes that are illegal inside a URL (here a DEL
-// control character) makes url.Parse fail on the cluster server URL. buildCluster
-// must not dereference the resulting nil *url.URL and must fall back to a
-// non-self-signed cluster configuration.
-func TestBuildCluster_HandlesUnparsableServerURL(t *testing.T) {
+// Every context carries its own credential, so the bearer token sent on any one
+// request stays a constant size however many environments the kubeconfig covers.
+func TestBuildConfig_IssuesACredentialPerEnvironment(t *testing.T) {
 	t.Parallel()
 
+	_, store := datastore.MustNewTestStore(t, true, false)
+	require.NoError(t, store.User().Create(&portainer.User{ID: 1}))
+
+	settings, err := store.Settings().Settings()
+	require.NoError(t, err)
+	settings.KubeconfigExpiry = "0"
+	require.NoError(t, store.Settings().UpdateSettings(settings))
+
+	jwtService, err := jwt.NewService("1h", store)
+	require.NoError(t, err)
+
+	clientFactory, err := cli.NewClientFactory(nil, nil, store, "instance", "", "")
+	require.NoError(t, err)
+
 	handler := &Handler{
+		JwtService:               jwtService,
 		kubeClusterAccessService: kubernetes.NewKubeClusterAccessService("", "", ""),
+		KubernetesClientFactory:  clientFactory,
 	}
 
-	endpoint := portainer.Endpoint{ID: 1, Name: "test-endpoint"}
+	endpoints := []portainer.Endpoint{
+		{ID: 1, Name: "first"},
+		{ID: 2, Name: "second"},
+	}
 
 	req := httptest.NewRequest(http.MethodGet, "/kubernetes/config", nil)
-	req.Host = "mysite.com\x7f"
 
-	cluster := handler.buildCluster(req, endpoint, false)
+	config, err := handler.buildConfig(req, &portainer.TokenData{ID: 1}, endpoints, false)
+	require.NoError(t, err)
+	require.Len(t, config.AuthInfos, len(endpoints))
+	require.Len(t, config.Contexts, len(endpoints))
 
-	require.False(t, cluster.Cluster.InsecureSkipTLSVerify)
-	require.Equal(t, "portainer-cluster-test-endpoint", cluster.Name)
+	for idx, endpoint := range endpoints {
+		authInfo := config.AuthInfos[idx]
+
+		require.Equal(t, authInfo.Name, config.Contexts[idx].Context.AuthInfo, "context points at another environment's credential")
+
+		parsed, _, _, err := jwtService.ParseAndVerifyToken(authInfo.AuthInfo.Token)
+		require.NoError(t, err)
+		require.Equal(t, endpoint.ID, parsed.EndpointID, "token reaches beyond its own environment")
+	}
 }
 
 func TestIsSelfSignedCertificate(t *testing.T) {

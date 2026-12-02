@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"path"
 	"regexp"
@@ -27,6 +28,7 @@ type baseTransport struct {
 	k8sClientFactory *cli.ClientFactory
 	dataStore        dataservices.DataStore
 	jwtService       portainer.JWTService
+	waitForTunnel    func() (string, error)
 }
 
 func newBaseTransport(httpTransport *http.Transport, tokenManager *tokenManager, endpoint *portainer.Endpoint, k8sClientFactory *cli.ClientFactory, dataStore dataservices.DataStore, jwtService portainer.JWTService) *baseTransport {
@@ -60,9 +62,7 @@ func (transport *baseTransport) proxyKubernetesRequest(request *http.Request) (*
 
 	switch {
 	case strings.EqualFold(requestPath, "/namespaces/portainer/configmaps/portainer-config") && (request.Method == "PUT" || request.Method == "POST"):
-		transport.k8sClientFactory.ClearClientCache()
-		defer transport.tokenManager.UpdateUserServiceAccountsForEndpoint(portainer.EndpointID(endpointID))
-		return transport.executeKubernetesRequest(request)
+		return transport.proxyPortainerConfigUpdate(request, portainer.EndpointID(endpointID))
 	case strings.EqualFold(requestPath, "/namespaces"):
 		return transport.executeKubernetesRequest(request)
 	case strings.HasPrefix(requestPath, "/namespaces"):
@@ -70,6 +70,20 @@ func (transport *baseTransport) proxyKubernetesRequest(request *http.Request) (*
 	default:
 		return transport.executeKubernetesRequest(request)
 	}
+}
+
+// proxyPortainerConfigUpdate forwards a portainer-config write and only refreshes the cached clients
+// and user service accounts once Kubernetes has accepted it.
+func (transport *baseTransport) proxyPortainerConfigUpdate(request *http.Request, endpointID portainer.EndpointID) (*http.Response, error) {
+	resp, err := transport.executeKubernetesRequest(request)
+	if !isSuccessfulResponse(resp, err) {
+		return resp, err
+	}
+
+	transport.k8sClientFactory.ClearClientCache()
+	transport.tokenManager.UpdateUserServiceAccountsForEndpoint(endpointID)
+
+	return resp, nil
 }
 
 func (transport *baseTransport) proxyNamespacedRequest(request *http.Request, fullRequestPath string) (*http.Response, error) {
@@ -102,7 +116,7 @@ func (transport *baseTransport) addTokenForExec(request *http.Request) error {
 		return err
 	}
 
-	token, err := transport.jwtService.GenerateTokenForKubeconfig(tokenData)
+	token, err := transport.jwtService.GenerateTokenForKubeconfig(tokenData, transport.endpoint.ID)
 	if err != nil {
 		return err
 	}
@@ -113,7 +127,7 @@ func (transport *baseTransport) addTokenForExec(request *http.Request) error {
 
 func (transport *baseTransport) executeKubernetesRequest(request *http.Request) (*http.Response, error) {
 
-	resp, err := transport.httpTransport.RoundTrip(request)
+	resp, err := transport.sendRequest(request)
 
 	// This fix was made to resolve a k8s e2e test, more detailed investigation should be done later.
 	if err == nil && resp.StatusCode == http.StatusMovedPermanently {
@@ -128,6 +142,34 @@ func (transport *baseTransport) executeKubernetesRequest(request *http.Request) 
 	}
 
 	return resp, err
+}
+
+func (transport *baseTransport) sendRequest(request *http.Request) (*http.Response, error) {
+	resp, err := transport.httpTransport.RoundTrip(request)
+	if transport.waitForTunnel == nil || !isDialError(err) || (request.Body != nil && request.Body != http.NoBody) {
+		return resp, err
+	}
+
+	tunnelAddr, err := transport.waitForTunnel()
+	if err != nil {
+		return nil, err
+	}
+
+	retry := request.Clone(request.Context())
+	retry.URL.Host = tunnelAddr
+
+	return transport.httpTransport.RoundTrip(retry)
+}
+
+func isDialError(err error) bool {
+	var opErr *net.OpError
+
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+// isSuccessfulResponse reports whether Kubernetes accepted the forwarded request
+func isSuccessfulResponse(resp *http.Response, err error) bool {
+	return err == nil && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
 }
 
 // #endregion

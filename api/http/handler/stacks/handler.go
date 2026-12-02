@@ -12,6 +12,8 @@ import (
 	dockerclient "github.com/portainer/portainer/api/docker/client"
 	"github.com/portainer/portainer/api/docker/consts"
 	"github.com/portainer/portainer/api/gitops/scheduling"
+	"github.com/portainer/portainer/api/gitops/workflows"
+	httperrors "github.com/portainer/portainer/api/http/errors"
 	"github.com/portainer/portainer/api/http/security"
 	"github.com/portainer/portainer/api/internal/authorization"
 	"github.com/portainer/portainer/api/internal/endpointutils"
@@ -110,6 +112,27 @@ func (handler *Handler) userCanAccessStack(securityContext *security.RestrictedR
 	return stackutils.UserIsAdminOrEndpointAdmin(user), nil
 }
 
+// authorizeKubernetesStackRead returns an error unless the caller may read the Kubernetes stack as
+// deployed: a kube admin, or granted every namespace the stack deploys into.
+func (handler *Handler) authorizeKubernetesStackRead(securityContext *security.RestrictedRequestContext, endpoint *portainer.Endpoint, stack *portainer.Stack) *httperror.HandlerError {
+	var allowed bool
+	err := handler.DataStore.ViewTx(func(tx dataservices.DataStoreTx) error {
+		var err error
+		allowed, err = workflows.AuthorizeKubeStackRead(tx, handler.KubernetesClientFactory, securityContext, endpoint, stack)
+
+		return err
+	})
+	if err != nil {
+		return httperror.InternalServerError("Unable to verify user authorizations to validate stack access", err)
+	}
+
+	if !allowed {
+		return httperror.Forbidden("Access denied to resource", httperrors.ErrResourceAccessDenied)
+	}
+
+	return nil
+}
+
 func (handler *Handler) userIsAdmin(userID portainer.UserID) (bool, error) {
 	user, err := handler.DataStore.User().Read(userID)
 	if err != nil {
@@ -140,7 +163,6 @@ func (handler *Handler) userCanManageStacks(securityContext *security.Restricted
 
 	if endpointutils.IsDockerEndpoint(endpoint) && !endpoint.SecuritySettings.AllowStackManagementForRegularUsers {
 		canCreate, err := handler.userCanCreateStack(securityContext)
-
 		if err != nil {
 			return false, fmt.Errorf("failed to get user from the database: %w", err)
 		}

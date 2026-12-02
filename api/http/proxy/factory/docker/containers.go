@@ -16,6 +16,7 @@ import (
 	"github.com/portainer/portainer/api/http/security"
 	"github.com/portainer/portainer/api/internal/authorization"
 	"github.com/portainer/portainer/api/logs"
+	"github.com/portainer/portainer/api/stacks/stackutils"
 
 	"github.com/docker/docker/client"
 	"github.com/segmentio/encoding/json"
@@ -31,6 +32,7 @@ var (
 	ErrSecurityOptSettingsForbidden   = errors.New("forbidden to use security-opt settings")
 	ErrContainerCapabilitiesForbidden = errors.New("forbidden to use container capabilities")
 	ErrBindMountsForbidden            = errors.New("forbidden to use bind mounts")
+	ErrNetworkAccessForbidden         = stackutils.ErrNetworkAccessForbidden
 )
 
 type PartialMount struct {
@@ -42,6 +44,19 @@ type PartialMount struct {
 			Options map[string]string `json:"Options"`
 		} `json:"DriverConfig"`
 	} `json:"VolumeOptions"`
+}
+
+type PartialEndpointSettings struct {
+	NetworkID string `json:"NetworkID"`
+}
+
+func ReferencedContainerNetworkNames(networkMode string, endpointsConfig map[string]PartialEndpointSettings) []string {
+	candidates := []string{networkMode}
+	for name, settings := range endpointsConfig {
+		candidates = append(candidates, name, settings.NetworkID)
+	}
+
+	return stackutils.ReferencedNetworkNames(candidates)
 }
 
 func referencedVolumeNames(binds []string, mounts []PartialMount) []string {
@@ -267,7 +282,11 @@ func (transport *Transport) decorateContainerCreationOperation(request *http.Req
 			Binds       []string       `json:"Binds"`
 			VolumesFrom []string       `json:"VolumesFrom"`
 			Mounts      []PartialMount `json:"Mounts"`
+			NetworkMode string         `json:"NetworkMode"`
 		} `json:"HostConfig"`
+		NetworkingConfig struct {
+			EndpointsConfig map[string]PartialEndpointSettings `json:"EndpointsConfig"`
+		} `json:"NetworkingConfig"`
 	}
 
 	forbiddenResponse := &http.Response{
@@ -325,13 +344,13 @@ func (transport *Transport) decorateContainerCreationOperation(request *http.Req
 			return nil, ErrContainerCapabilitiesForbidden
 		}
 
+		getClient := func() (*client.Client, error) {
+			agentTargetHeader := request.Header.Get(portainer.PortainerAgentTargetHeader)
+
+			return transport.dockerClientFactory.CreateClient(transport.endpoint, agentTargetHeader, nil)
+		}
+
 		if !securitySettings.AllowBindMountsForRegularUsers {
-			getClient := func() (*client.Client, error) {
-				agentTargetHeader := request.Header.Get(portainer.PortainerAgentTargetHeader)
-
-				return transport.dockerClientFactory.CreateClient(transport.endpoint, agentTargetHeader, nil)
-			}
-
 			if err := CheckContainerBindMountRestrictions(request.Context(), partialContainer.HostConfig.Binds, partialContainer.HostConfig.VolumesFrom, partialContainer.HostConfig.Mounts, getClient); err != nil {
 				if errors.Is(err, ErrBindMountsForbidden) {
 					return forbiddenResponse, err
@@ -339,6 +358,15 @@ func (transport *Transport) decorateContainerCreationOperation(request *http.Req
 
 				return nil, err
 			}
+		}
+
+		networkNames := ReferencedContainerNetworkNames(partialContainer.HostConfig.NetworkMode, partialContainer.NetworkingConfig.EndpointsConfig)
+		if err := transport.authorizeReferencedNetworks(tokenData.ID, networkNames, getClient); err != nil {
+			if errors.Is(err, ErrNetworkAccessForbidden) {
+				return forbiddenResponse, err
+			}
+
+			return nil, err
 		}
 
 		request.Body = io.NopCloser(bytes.NewBuffer(body))

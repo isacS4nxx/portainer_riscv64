@@ -20,17 +20,16 @@ type Handler struct {
 	DataStore      dataservices.DataStore
 	FileService    portainer.FileService
 	GitService     portainer.GitService
-	gitFetchMutexs map[portainer.TemplateID]*sync.Mutex
+	gitFetchMutexs sync.Map // map[portainer.TemplateID]*sync.Mutex
 }
 
 // NewHandler creates a handler to manage environment(endpoint) group operations.
 func NewHandler(bouncer security.BouncerService, dataStore dataservices.DataStore, fileService portainer.FileService, gitService portainer.GitService) *Handler {
 	h := &Handler{
-		Router:         mux.NewRouter(),
-		DataStore:      dataStore,
-		FileService:    fileService,
-		GitService:     gitService,
-		gitFetchMutexs: make(map[portainer.TemplateID]*sync.Mutex),
+		Router:      mux.NewRouter(),
+		DataStore:   dataStore,
+		FileService: fileService,
+		GitService:  gitService,
 	}
 
 	h.Handle("/custom_templates/create/{method}",
@@ -50,12 +49,12 @@ func NewHandler(bouncer security.BouncerService, dataStore dataservices.DataStor
 	return h
 }
 
-func userCanEditTemplate(customTemplate *portainer.CustomTemplate, securityContext *security.RestrictedRequestContext) bool {
-	resourceControl := customTemplate.ResourceControl
-
-	if securityContext.IsAdmin {
+func userCanEditTemplate(customTemplate *portainer.CustomTemplate, sc *security.RestrictedRequestContext) bool {
+	if sc.IsAdmin {
 		return true
 	}
+
+	resourceControl := customTemplate.ResourceControl
 
 	if resourceControl == nil || resourceControl.AdministratorsOnly {
 		return false
@@ -65,13 +64,40 @@ func userCanEditTemplate(customTemplate *portainer.CustomTemplate, securityConte
 		return true
 	}
 
-	if customTemplate.CreatedByUserID != securityContext.UserID {
+	if customTemplate.CreatedByUserID != sc.UserID {
 		return false
 	}
 
-	teamIDs := slicesx.Map(securityContext.UserMemberships, func(m portainer.TeamMembership) portainer.TeamID {
-		return m.TeamID
-	})
+	teamIDs := authorization.TeamIDs(sc.UserMemberships)
 
-	return authorization.UserCanAccessResource(securityContext.UserID, teamIDs, resourceControl)
+	return authorization.UserCanAccessResource(sc.UserID, teamIDs, resourceControl)
+}
+
+func userCanReadTemplate(customTemplate *portainer.CustomTemplate, sc *security.RestrictedRequestContext) bool {
+	if sc.IsAdmin {
+		return true
+	}
+
+	resourceControl := customTemplate.ResourceControl
+
+	if resourceControl == nil || resourceControl.AdministratorsOnly {
+		return false
+	}
+
+	if resourceControl.Public {
+		return true
+	}
+
+	teamIDs := authorization.TeamIDs(sc.UserMemberships)
+
+	return authorization.UserCanAccessResource(sc.UserID, teamIDs, resourceControl)
+}
+
+func filterAuthorizedCustomTemplates(
+	customTemplates []portainer.CustomTemplate,
+	sc *security.RestrictedRequestContext,
+) []portainer.CustomTemplate {
+	return slicesx.Filter(customTemplates, func(customTemplate portainer.CustomTemplate) bool {
+		return userCanReadTemplate(&customTemplate, sc)
+	})
 }

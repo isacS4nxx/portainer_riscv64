@@ -13689,6 +13689,10 @@ export type CustomTemplateGitFetchErrors = {
    */
   400: unknown;
   /**
+   * Access denied to resource
+   */
+  403: unknown;
+  /**
    * Custom template not found
    */
   404: unknown;
@@ -15077,6 +15081,10 @@ export type EndpointGroupUpdateErrors = {
    */
   400: unknown;
   /**
+   * Renaming the default 'Unassigned' group is not allowed
+   */
+  403: unknown;
+  /**
    * EndpointGroup not found
    */
   404: unknown;
@@ -15701,7 +15709,7 @@ export type EndpointForceUpdateServiceErrors = {
    */
   403: unknown;
   /**
-   * endpoint not found
+   * endpoint not found, or service not found or not accessible
    */
   404: unknown;
   /**
@@ -16653,7 +16661,7 @@ export type GitOpsSourcesUpdateAccessResponse =
 
 export type GitOpsSourcesTestByIdData = {
   /**
-   * Optional connection overrides; omitted fields fall back to stored values
+   * Optional changes to the stored settings, used only for this test. A field that is not sent keeps its stored value. Fields other than name and interval need write access to the source
    */
   body?: SourcesGitSourceUpdatePayload;
   path: {
@@ -16672,7 +16680,7 @@ export type GitOpsSourcesTestByIdErrors = {
    */
   400: unknown;
   /**
-   * Access denied
+   * Access denied, or the request changes settings and the user has no write access to the source
    */
   403: unknown;
   /**
@@ -22870,11 +22878,11 @@ export type StackUpdateData = {
      */
     id: number;
   };
-  query: {
+  query?: {
     /**
-     * Environment identifier
+     * Environment(endpoint) identifier the stack belongs to. It can only be used by an administrator to bind a legacy stack that has no environment recorded.
      */
-    endpointId: number;
+    endpointId?: number;
   };
   url: '/stacks/{id}';
 };
@@ -23024,7 +23032,7 @@ export type StackUpdateGitData = {
   };
   query?: {
     /**
-     * Stacks created before version 1.18.0 might not have an associated environment(endpoint) identifier. Use this optional parameter to set the environment(endpoint) identifier used by the stack.
+     * Environment(Endpoint) identifier the stack belongs to. It can only be used by an administrator to bind a legacy stack that has no environment recorded.
      */
     endpointId?: number;
   };
@@ -23073,7 +23081,7 @@ export type StackGitRedeployData = {
   };
   query?: {
     /**
-     * Stacks created before version 1.18.0 might not have an associated environment(endpoint) identifier. Use this optional parameter to set the environment(endpoint) identifier used by the stack.
+     * Environment(Endpoint) identifier the stack belongs to. It can only be used by an administrator to bind a legacy stack that has no environment recorded.
      */
     endpointId?: number;
   };
@@ -23124,12 +23132,7 @@ export type StackMigrateData = {
      */
     id: number;
   };
-  query?: {
-    /**
-     * Stacks created before version 1.18.0 might not have an associated environment(endpoint) identifier. Use this optional parameter to set the environment(endpoint) identifier used by the stack.
-     */
-    endpointId?: number;
-  };
+  query?: never;
   url: '/stacks/{id}/migrate';
 };
 
@@ -23176,7 +23179,7 @@ export type StackStartData = {
   };
   query: {
     /**
-     * Environment identifier
+     * Environment(Endpoint) identifier the stack belongs to
      */
     endpointId: number;
   };
@@ -23225,7 +23228,7 @@ export type StackStopData = {
   };
   query: {
     /**
-     * Environment identifier
+     * Environment(Endpoint) identifier the stack belongs to
      */
     endpointId: number;
   };
@@ -24577,6 +24580,10 @@ export type UserDeleteErrors = {
    */
   404: unknown;
   /**
+   * User is the last administrator
+   */
+  409: unknown;
+  /**
    * Server error
    */
   500: unknown;
@@ -24661,7 +24668,7 @@ export type UserUpdateErrors = {
    */
   404: unknown;
   /**
-   * Username already exist
+   * Username already exist or the user is the last administrator
    */
   409: unknown;
   /**
@@ -25389,6 +25396,14 @@ export type GetWebsocketExecErrors = {
    * Bad Request
    */
   400: unknown;
+  /**
+   * Forbidden
+   */
+  403: unknown;
+  /**
+   * Not Found
+   */
+  404: unknown;
   /**
    * Conflict
    */

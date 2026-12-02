@@ -4,6 +4,7 @@ import (
 	"strconv"
 
 	portainer "github.com/portainer/portainer/api"
+	"github.com/portainer/portainer/api/set"
 	"github.com/portainer/portainer/api/stacks/stackutils"
 	"github.com/portainer/portainer/pkg/authorization"
 )
@@ -49,28 +50,26 @@ func DecorateCustomTemplates(templates []portainer.CustomTemplate, resourceContr
 	return templates
 }
 
-// FilterAuthorizedStacks returns a list of decorated stacks filtered through resource control access checks.
-func FilterAuthorizedStacks(stacks []portainer.Stack, userID portainer.UserID, userTeamIDs []portainer.TeamID) []portainer.Stack {
+// FilterAuthorizedStacks returns a list of decorated stacks
+// filtered through environment and resource control access checks.
+// Stacks on an environment missing from accessibleEndpointIDs are excluded.
+func FilterAuthorizedStacks(
+	stacks []portainer.Stack,
+	userID portainer.UserID,
+	userTeamIDs []portainer.TeamID,
+	accessibleEndpointIDs set.Set[portainer.EndpointID],
+) []portainer.Stack {
 	authorizedStacks := make([]portainer.Stack, 0)
 
 	for _, stack := range stacks {
+		if !accessibleEndpointIDs.Contains(stack.EndpointID) {
+			continue
+		}
+
 		if stack.ResourceControl != nil && UserCanAccessResource(userID, userTeamIDs, stack.ResourceControl) {
 			authorizedStacks = append(authorizedStacks, stack)
 		}
 	}
 
 	return authorizedStacks
-}
-
-// FilterAuthorizedCustomTemplates returns a list of decorated custom templates filtered through resource control access checks.
-func FilterAuthorizedCustomTemplates(customTemplates []portainer.CustomTemplate, user *portainer.User, userTeamIDs []portainer.TeamID) []portainer.CustomTemplate {
-	authorizedTemplates := make([]portainer.CustomTemplate, 0)
-
-	for _, customTemplate := range customTemplates {
-		if customTemplate.CreatedByUserID == user.ID || (customTemplate.ResourceControl != nil && UserCanAccessResource(user.ID, userTeamIDs, customTemplate.ResourceControl)) {
-			authorizedTemplates = append(authorizedTemplates, customTemplate)
-		}
-	}
-
-	return authorizedTemplates
 }

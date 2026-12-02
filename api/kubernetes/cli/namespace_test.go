@@ -271,8 +271,12 @@ func TestCombineNamespacesWithResourceQuotasNilResourceQuotas(t *testing.T) {
 		"ns-1": {Name: "ns-1"},
 	}
 
+	resourceQuotas, err := kcl.GetResourceQuotas("")
+	require.True(t, k8serrors.IsNotFound(err))
+	require.Nil(t, resourceQuotas)
+
 	rr := httptest.NewRecorder()
-	handlerErr := kcl.CombineNamespacesWithResourceQuotas(namespaces, rr)
+	handlerErr := kcl.CombineNamespacesWithResourceQuotas(namespaces, resourceQuotas, rr)
 	require.Nil(t, handlerErr)
 	require.Equal(t, http.StatusOK, rr.Code)
 	require.Contains(t, rr.Body.String(), "ns-1")
