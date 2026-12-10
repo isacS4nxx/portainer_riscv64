@@ -2454,6 +2454,10 @@ export type PortainerEdgeStackDeploymentStatus = {
   RollbackTo?: number;
   Time?: number;
   Type?: PortainerEdgeStackStatusType;
+  /**
+   * UpdaterPhase is the step the updater reported, only set for agent update edge stacks
+   */
+  UpdaterPhase?: PortainerUpdaterPhase;
   Version?: number;
 };
 
@@ -3984,6 +3988,32 @@ export type PortainerTemplateVolume = {
    */
   readonly?: boolean;
 };
+
+export const PortainerUpdaterPhase = {
+  /**
+   * UpdaterPhaseStarted
+   */
+  UPDATER_PHASE_STARTED: 'started',
+  /**
+   * UpdaterPhasePulling
+   */
+  UPDATER_PHASE_PULLING: 'pulling',
+  /**
+   * UpdaterPhaseSucceeded
+   */
+  UPDATER_PHASE_SUCCEEDED: 'succeeded',
+  /**
+   * UpdaterPhaseFailed
+   */
+  UPDATER_PHASE_FAILED: 'failed',
+  /**
+   * UpdaterPhaseAlreadyInProgress
+   */
+  UPDATER_PHASE_ALREADY_IN_PROGRESS: 'already_in_progress',
+} as const;
+
+export type PortainerUpdaterPhase =
+  (typeof PortainerUpdaterPhase)[keyof typeof PortainerUpdaterPhase];
 
 export type PortainerUser = {
   /**
@@ -13850,9 +13880,9 @@ export type DockerContainerGpusInspectData = {
      */
     environmentId: number;
     /**
-     * Container identifier
+     * Container identifier (full ID, short ID or name)
      */
-    containerId: number;
+    containerId: string;
   };
   query?: never;
   url: '/docker/{environmentId}/containers/{containerId}/gpus';
@@ -13863,6 +13893,10 @@ export type DockerContainerGpusInspectErrors = {
    * Bad request
    */
   400: unknown;
+  /**
+   * Permission denied to access the container
+   */
+  403: unknown;
   /**
    * Environment or container not found
    */
@@ -16142,6 +16176,14 @@ export type EndpointRegistriesListData = {
 };
 
 export type EndpointRegistriesListErrors = {
+  /**
+   * Access denied to the environment or namespace
+   */
+  403: unknown;
+  /**
+   * Environment not found
+   */
+  404: unknown;
   /**
    * Server error
    */

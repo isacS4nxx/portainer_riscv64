@@ -104,7 +104,7 @@ info:
     name: zlib
     url: https://github.com/portainer/portainer/blob/HEAD/LICENSE
   title: PortainerCE API
-  version: 2.45.4
+  version: 2.45.5
 paths:
   /auth:
     post:
@@ -550,7 +550,8 @@ paths:
         - custom_templates
   "/docker/{environmentId}/containers/{containerId}/gpus":
     get:
-      description: "**Access policy**:"
+      description: "**Access policy**: authenticated user with access to the
+        environment and to the container through its resource control"
       operationId: dockerContainerGpusInspect
       parameters:
         - description: Environment identifier
@@ -559,12 +560,12 @@ paths:
           required: true
           schema:
             type: integer
-        - description: Container identifier
+        - description: Container identifier (full ID, short ID or name)
           in: path
           name: containerId
           required: true
           schema:
-            type: integer
+            type: string
       responses:
         "200":
           description: Success
@@ -574,11 +575,14 @@ paths:
                 $ref: "#/components/schemas/containers.containerGpusResponse"
         "400":
           description: Bad request
+        "403":
+          description: Permission denied to access the container
         "404":
           description: Environment or container not found
         "500":
           description: Internal server error
       security:
+        - ApiKeyAuth: []
         - jwt: []
       summary: Fetch container gpus data
       tags:
@@ -2881,6 +2885,10 @@ paths:
                 items:
                   $ref: "#/components/schemas/portainer.Registry"
                 type: array
+        "403":
+          description: Access denied to the environment or namespace
+        "404":
+          description: Environment not found
         "500":
           description: Server error
       security:
@@ -16028,6 +16036,11 @@ components:
           type: integer
         Type:
           $ref: "#/components/schemas/portainer.EdgeStackStatusType"
+        UpdaterPhase:
+          allOf:
+            - $ref: "#/components/schemas/portainer.UpdaterPhase"
+          description: UpdaterPhase is the step the updater reported, only set for agent
+            update edge stacks
         Version:
           type: integer
       type: object
@@ -17780,6 +17793,20 @@ components:
           example: true
           type: boolean
       type: object
+    portainer.UpdaterPhase:
+      enum:
+        - started
+        - pulling
+        - succeeded
+        - failed
+        - already_in_progress
+      type: string
+      x-enum-varnames:
+        - UpdaterPhaseStarted
+        - UpdaterPhasePulling
+        - UpdaterPhaseSucceeded
+        - UpdaterPhaseFailed
+        - UpdaterPhaseAlreadyInProgress
     portainer.User:
       properties:
         Id:

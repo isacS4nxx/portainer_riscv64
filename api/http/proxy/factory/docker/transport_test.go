@@ -1093,6 +1093,56 @@ func TestTransport_ProxyDockerRequest_rejectsEncodedSeparator(t *testing.T) {
 	require.NoError(t, r.Body.Close())
 }
 
+func TestTransport_proxyDockerRequest_agentWebsocketIsAdminOnly(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	transport := &Transport{
+		endpoint:             &portainer.Endpoint{URL: srv.URL, Type: portainer.AgentOnDockerEnvironment},
+		signatureService:     sigtest.NewSignatureService(t),
+		reverseTunnelService: &noopReverseTunnelService{},
+		HTTPTransport:        &http.Transport{},
+	}
+
+	admin := portainer.TokenData{ID: 1, Username: "admin", Role: portainer.AdministratorRole}
+	std := portainer.TokenData{ID: 2, Username: "std", Role: portainer.StandardUserRole}
+
+	f := func(token portainer.TokenData, path string, expectedStatus int) {
+		t.Helper()
+
+		req := httptest.NewRequest(http.MethodGet, srv.URL+path, nil)
+		req.RequestURI = ""
+		req = req.WithContext(security.StoreTokenData(req, &token))
+
+		resp, err := transport.proxyDockerRequest(req, false)
+		require.NoError(t, err)
+		require.Equal(t, expectedStatus, resp.StatusCode, path)
+		require.NoError(t, resp.Body.Close())
+	}
+
+	// standard users cannot reach the agent websocket routes under any prefix
+	f(std, "/websocket/attach?id=abc", http.StatusForbidden)
+	f(std, "/websocket/exec?id=abc", http.StatusForbidden)
+	f(std, "/websocket/pod", http.StatusForbidden)
+	f(std, "/v1/websocket/attach?id=abc", http.StatusForbidden)
+	f(std, "/v2/websocket/exec?id=abc", http.StatusForbidden)
+	f(std, "/v1.41/websocket/attach?id=abc", http.StatusForbidden)
+	f(std, "/containers/../websocket/attach?id=abc", http.StatusForbidden)
+
+	// administrators keep access
+	f(admin, "/websocket/attach?id=abc", http.StatusOK)
+	f(admin, "/v1/websocket/exec?id=abc", http.StatusOK)
+	f(admin, "/v2/websocket/attach?id=abc", http.StatusOK)
+
+	// other agent routes are not affected
+	f(std, "/v2/agents", http.StatusOK)
+	f(std, "/ping", http.StatusOK)
+}
+
 func TestTransport_proxyBuildRequest_NetworkMode(t *testing.T) {
 	t.Parallel()
 
@@ -1546,6 +1596,85 @@ func TestTransport_proxyDockerRequest_AgentRoutes(t *testing.T) {
 			}
 
 			request := httptest.NewRequest(test.method, agent.URL+test.path, nil)
+			request = request.WithContext(security.StoreTokenData(request, &portainer.TokenData{
+				ID:       test.user.ID,
+				Username: test.user.Username,
+				Role:     test.user.Role,
+			}))
+
+			resp, err := transport.proxyDockerRequest(request, false)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			require.Equal(t, test.wantForwarded, forwarded.Load())
+			if !test.wantForwarded {
+				require.Equal(t, http.StatusForbidden, resp.StatusCode)
+			}
+		})
+	}
+}
+
+func TestTransport_proxyDockerRequest_PodmanNativeAPIIsAdminOnly(t *testing.T) {
+	t.Parallel()
+
+	admin := portainer.User{ID: 1, Username: "admin", Role: portainer.AdministratorRole}
+	standard := portainer.User{ID: 2, Username: "standard", Role: portainer.StandardUserRole}
+	endpoint := &portainer.Endpoint{
+		ID:                 1,
+		Type:               portainer.DockerEnvironment,
+		ContainerEngine:    portainer.ContainerEnginePodman,
+		UserAccessPolicies: portainer.UserAccessPolicies{standard.ID: portainer.AccessPolicy{RoleID: 1}},
+	}
+
+	_, ds := datastore.MustNewTestStore(t, true, false)
+	require.NoError(t, ds.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		require.NoError(t, tx.User().Create(&admin))
+		require.NoError(t, tx.User().Create(&standard))
+
+		return tx.Endpoint().Create(endpoint)
+	}))
+
+	tests := []struct {
+		name          string
+		user          portainer.User
+		method        string
+		path          string
+		wantForwarded bool
+	}{
+		{name: "standard user cannot create a container", user: standard, method: http.MethodPost, path: "/v5.0.0/libpod/containers/create"},
+		{name: "standard user cannot start a container", user: standard, method: http.MethodPost, path: "/v5.0.0/libpod/containers/abc/start"},
+		{name: "standard user cannot list containers", user: standard, method: http.MethodGet, path: "/v5.0.0/libpod/containers/json"},
+		{name: "standard user cannot reach the unversioned API", user: standard, method: http.MethodPost, path: "/libpod/containers/create"},
+		{name: "standard user cannot reach the API through the agent v1 prefix", user: standard, method: http.MethodPost, path: "/v1/libpod/containers/create"},
+		{name: "standard user cannot reach the API through the agent v2 prefix", user: standard, method: http.MethodPost, path: "/v2/libpod/containers/create"},
+		{name: "standard user cannot create a privileged container through the Docker-compatible API under the agent v1 prefix", user: standard, method: http.MethodPost, path: "/v1/containers/create"},
+		{name: "admin creates a container", user: admin, method: http.MethodPost, path: "/v5.0.0/libpod/containers/create", wantForwarded: true},
+		{name: "standard user cannot reach the API by climbing out of an agent route", user: standard, method: http.MethodPost, path: "/v2/agents/../libpod/containers/create"},
+		{name: "standard user cannot reach the API under a version with letters", user: standard, method: http.MethodPost, path: "/v1a/libpod/containers/create"},
+		{name: "standard user cannot reach the API under a version with a dash", user: standard, method: http.MethodPost, path: "/v5-dev/libpod/containers/create"},
+		{name: "admin creates a container through the agent v1 prefix", user: admin, method: http.MethodPost, path: "/v1/libpod/containers/create", wantForwarded: true},
+		{name: "standard user still reaches the Docker-compatible API", user: standard, method: http.MethodGet, path: "/v5.0.0/info", wantForwarded: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			var forwarded atomic.Bool
+			podman := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				forwarded.Store(true)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer podman.Close()
+
+			transport := &Transport{
+				endpoint:         endpoint,
+				dataStore:        ds,
+				signatureService: sigtest.NewSignatureService(t),
+				HTTPTransport:    &http.Transport{},
+			}
+
+			request := httptest.NewRequest(test.method, podman.URL+test.path, nil)
 			request = request.WithContext(security.StoreTokenData(request, &portainer.TokenData{
 				ID:       test.user.ID,
 				Username: test.user.Username,
