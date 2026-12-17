@@ -9262,7 +9262,7 @@ export const registryConfigure = <ThrowOnError extends boolean = true>(
  * Test registry connection
  *
  * Test connection to a registry with provided credentials
- * **Access policy**: authenticated
+ * **Access policy**: administrator
  */
 export const registryPing = <ThrowOnError extends boolean = true>(
   options: Options<RegistryPingData, ThrowOnError>

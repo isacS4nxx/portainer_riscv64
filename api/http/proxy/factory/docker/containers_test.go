@@ -37,6 +37,7 @@ func newContainerCreationFixtures(t *testing.T, extraRoutes RoutesDefinition) *c
 
 	routes := RoutesDefinition{
 		{http.MethodPost, "/containers/create"}: map[string]any{"Id": "abc123", "Warnings": []any{}},
+		{http.MethodGet, "/networks/bridge"}:    network.Inspect{ID: "bridgeid", Name: "bridge", Driver: "bridge"},
 	}
 	maps.Copy(routes, extraRoutes)
 
@@ -76,6 +77,20 @@ func newContainerCreationFixtures(t *testing.T, extraRoutes RoutesDefinition) *c
 	require.NoError(t, err)
 
 	return f
+}
+
+func (f *containerCreationFixtures) setSecuritySettings(t *testing.T, settings portainer.EndpointSecuritySettings) {
+	t.Helper()
+
+	err := f.ds.UpdateTx(func(tx dataservices.DataStoreTx) error {
+		return tx.Endpoint().UpdateEndpoint(f.endpointID, &portainer.Endpoint{
+			ID:               f.endpointID,
+			Name:             "test-env",
+			URL:              f.dockerSrv.URL,
+			SecuritySettings: settings,
+		})
+	})
+	require.NoError(t, err)
 }
 
 func (f *containerCreationFixtures) newTransport() *Transport {
@@ -277,6 +292,13 @@ func TestDecorateContainerCreationOperation_BindMountRestrictions(t *testing.T) 
 		"HostConfig": map[string]any{"Binds": []string{`C:\Users\Public:C:\data`}},
 	}, false, true)
 
+	// relative bind sources are host paths, not volume names
+	for _, source := range []string{".", "..", "./x", "../x", "../../../../../../../../../"} {
+		f(nil, map[string]any{
+			"HostConfig": map[string]any{"Binds": []string{source + ":/host"}},
+		}, false, true)
+	}
+
 	// bind Type match is case-insensitive
 	f(nil, map[string]any{
 		"HostConfig": map[string]any{"Mounts": []map[string]any{{"Type": "BIND", "Source": "/", "Target": "/host"}}},
@@ -306,8 +328,8 @@ func TestDecorateContainerCreationOperation_NetworkResourceControl(t *testing.T)
 
 	networkRoutes := func(name, id string) RoutesDefinition {
 		return RoutesDefinition{
-			{http.MethodGet, "/networks/" + name}: network.Inspect{ID: id, Name: name},
-			{http.MethodGet, "/networks/" + id}:   network.Inspect{ID: id, Name: name},
+			{http.MethodGet, "/networks/" + name}: network.Inspect{ID: id, Name: name, Driver: "bridge"},
+			{http.MethodGet, "/networks/" + id}:   network.Inspect{ID: id, Name: name, Driver: "bridge"},
 		}
 	}
 
@@ -370,6 +392,14 @@ func TestDecorateContainerCreationOperation_NetworkResourceControl(t *testing.T)
 			"EndpointsConfig": map[string]any{"bridgeid": map[string]any{}},
 		},
 	}, nil, false)
+
+	// joining a user-created network named like a built-in one is forbidden, by name and by ID
+	f(networkRoutes("nat", "natid"), map[string]any{
+		"HostConfig": map[string]any{"NetworkMode": "nat"},
+	}, nil, true)
+	f(networkRoutes("nat", "natid"), map[string]any{
+		"HostConfig": map[string]any{"NetworkMode": "natid"},
+	}, nil, true)
 
 	// joining a named network with no resource control at all is forbidden
 	f(networkRoutes("ownernet", "ownernetid"), map[string]any{
@@ -454,8 +484,7 @@ func TestDecorateContainerCreationOperation_NetworkResourceControl(t *testing.T)
 	f(ownedAndForeign, endpointsConfig("mynet", map[string]any{"networkid": "ownernetid"}), ownMynet, true)
 
 	// keys skipped by the name check are still user-defined to the daemon, so their NetworkID is authorized
-	f(ownedAndForeign, endpointsConfig("ingress", map[string]any{"NetworkID": "ownernetid"}), ownMynet, true)
-	f(ownedAndForeign, endpointsConfig("nat", map[string]any{"NetworkID": "ownernetid"}), ownMynet, true)
+	f(ownedAndForeign, endpointsConfig("none", map[string]any{"NetworkID": "ownernetid"}), ownMynet, true)
 	f(ownedAndForeign, endpointsConfig("service:x", map[string]any{"NetworkID": "ownernetid"}), ownMynet, true)
 }
 
@@ -477,5 +506,92 @@ func TestDecorateContainerCreationOperation_CapabilitiesForbidden(t *testing.T) 
 
 		err = resp.Body.Close()
 		require.NoError(t, err, field)
+	}
+}
+
+func TestDecorateContainerCreationOperation_DeviceMappingForbidden(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		field      string
+		hostConfig map[string]any
+	}{
+		{"Devices", map[string]any{"Devices": []map[string]string{{"PathOnHost": "/dev/sda", "PathInContainer": "/dev/sda", "CgroupPermissions": "rwm"}}}},
+		{"DeviceCgroupRules", map[string]any{"DeviceCgroupRules": []string{"b *:* rwm"}}},
+		{"DeviceRequests", map[string]any{"DeviceRequests": []map[string]any{{"Driver": "nvidia", "Count": -1, "Capabilities": [][]string{{"gpu"}}}}}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.field, func(t *testing.T) {
+			t.Parallel()
+
+			body := map[string]any{"HostConfig": tc.hostConfig}
+			fx := newContainerCreationFixtures(t, nil)
+			transport := fx.newTransport()
+
+			resp, err := transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.stdUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+			require.ErrorIs(t, err, ErrDeviceMappingForbidden)
+			require.NotNil(t, resp)
+			require.Equal(t, http.StatusForbidden, resp.StatusCode)
+			require.NoError(t, resp.Body.Close())
+
+			resp, err = transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.adminUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+			require.NoError(t, err)
+			require.NotEqual(t, http.StatusForbidden, resp.StatusCode)
+			require.NoError(t, resp.Body.Close())
+
+			fx.setSecuritySettings(t, portainer.EndpointSecuritySettings{AllowDeviceMappingForRegularUsers: true})
+
+			resp, err = transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.stdUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+			require.NoError(t, err)
+			require.NotEqual(t, http.StatusForbidden, resp.StatusCode)
+			require.NoError(t, resp.Body.Close())
+		})
+	}
+}
+
+func TestDecorateContainerCreationOperation_SecurityOptForbidden(t *testing.T) {
+	t.Parallel()
+
+	fx := newContainerCreationFixtures(t, nil)
+	transport := fx.newTransport()
+
+	forbidden := map[string]map[string]any{
+		"SecurityOpt":         {"SecurityOpt": []string{"systempaths=unconfined"}},
+		"empty MaskedPaths":   {"MaskedPaths": []string{}},
+		"empty ReadonlyPaths": {"ReadonlyPaths": []string{}},
+		"custom MaskedPaths":  {"MaskedPaths": []string{"/nonexistent"}},
+		"lowercase key":       {"maskedpaths": []string{}},
+	}
+
+	for name, hostConfig := range forbidden {
+		body := map[string]any{"HostConfig": hostConfig}
+
+		resp, err := transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.stdUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+		require.ErrorIs(t, err, ErrSecurityOptSettingsForbidden, name)
+		require.NotNil(t, resp, name)
+		require.Equal(t, http.StatusForbidden, resp.StatusCode, name)
+		require.NoError(t, resp.Body.Close(), name)
+
+		resp, err = transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.adminUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+		require.NoError(t, err, name)
+		require.NotNil(t, resp, name)
+		require.NoError(t, resp.Body.Close(), name)
+	}
+
+	// omitted or null lists keep the daemon defaults
+	allowed := map[string]map[string]any{
+		"omitted": {},
+		"null":    {"MaskedPaths": nil, "ReadonlyPaths": nil},
+	}
+
+	for name, hostConfig := range allowed {
+		body := map[string]any{"HostConfig": hostConfig}
+
+		resp, err := transport.decorateContainerCreationOperation(fx.newRequest(t, body, fx.stdUser), containerObjectIdentifier, portainer.ContainerResourceControl)
+		require.NoError(t, err, name)
+		require.NotNil(t, resp, name)
+		require.Equal(t, http.StatusOK, resp.StatusCode, name)
+		require.NoError(t, resp.Body.Close(), name)
 	}
 }

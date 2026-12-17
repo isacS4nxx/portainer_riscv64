@@ -1,23 +1,21 @@
 package docker
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"path"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
 	portainer "github.com/portainer/portainer/api"
 	"github.com/portainer/portainer/api/dataservices"
 	"github.com/portainer/portainer/api/docker/client"
+	"github.com/portainer/portainer/api/http/proxy/factory/dockerhub"
 	"github.com/portainer/portainer/api/http/proxy/factory/utils"
 	"github.com/portainer/portainer/api/http/security"
 	"github.com/portainer/portainer/api/internal/authorization"
@@ -100,6 +98,7 @@ func (transport *Transport) RoundTrip(request *http.Request) (*http.Response, er
 var prefixProxyFuncMap = map[string]func(*Transport, *http.Request, string) (*http.Response, error){
 	"browse":     (*Transport).proxyAgentBrowseRequest,
 	"build":      (*Transport).proxyBuildRequest,
+	"commit":     (*Transport).proxyCommitRequest,
 	"configs":    (*Transport).proxyConfigRequest,
 	"containers": (*Transport).proxyContainerRequest,
 	"exec":       (*Transport).proxyExecRequest,
@@ -236,39 +235,12 @@ func (transport *Transport) proxyAgentRequest(r *http.Request, unversionedPath s
 	case strings.HasPrefix(requestPath, "/browse"):
 		return transport.proxyAgentBrowseRequest(r, requestPath)
 	case strings.HasPrefix(requestPath, "/dockerhub"):
-		requestPath, registryIdString := path.Split(r.URL.Path)
-
-		registryID, err := strconv.Atoi(registryIdString)
-		if err != nil {
-			return nil, fmt.Errorf("missing registry id: %w", err)
-		}
-
-		r.URL.Path = strings.TrimSuffix(requestPath, "/")
-
-		registry := &portainer.Registry{
-			Type: portainer.DockerHubRegistry,
-		}
-
-		if registryID != 0 {
-			registry, err = transport.dataStore.Registry().Read(portainer.RegistryID(registryID))
-			if err != nil {
-				return nil, fmt.Errorf("failed fetching registry: %w", err)
-			}
-		}
-
-		if registry.Type != portainer.DockerHubRegistry {
-			return nil, errors.New("Invalid registry type")
-		}
-
-		newBody, err := json.Marshal(registry)
-		if err != nil {
+		err := dockerhub.RewriteStatusRequest(r, transport.dataStore, nil, transport.endpoint.ID)
+		if errors.Is(err, dockerhub.ErrRegistryAccessDenied) {
+			return utils.WriteAccessDeniedResponse()
+		} else if err != nil {
 			return nil, err
 		}
-
-		r.Method = http.MethodPost
-
-		r.Body = io.NopCloser(bytes.NewReader(newBody))
-		r.ContentLength = int64(len(newBody))
 	}
 
 	return transport.executeDockerRequest(r)
@@ -385,6 +357,15 @@ func (transport *Transport) proxyContainerRequest(request *http.Request, unversi
 	}
 }
 
+func (transport *Transport) proxyCommitRequest(request *http.Request, _ string) (*http.Response, error) {
+	containerIDs := request.URL.Query()["container"]
+	if len(containerIDs) != 1 || containerIDs[0] == "" {
+		return utils.WriteAccessDeniedResponse()
+	}
+
+	return transport.restrictedResourceOperation(request, containerIDs[0], containerIDs[0], portainer.ContainerResourceControl, false)
+}
+
 func (transport *Transport) proxyExecRequest(request *http.Request, unversionedPath string) (*http.Response, error) {
 	execID := path.Base(path.Dir(unversionedPath))
 
@@ -460,10 +441,6 @@ func (transport *Transport) proxyServiceRequest(request *http.Request, unversion
 				return transport.decorateServiceUpdateOperation(request, serviceID)
 			}
 
-			if err := transport.decorateRegistryAuthenticationHeader(request); err != nil {
-				return nil, err
-			}
-
 			return transport.restrictedResourceOperation(request, serviceID, serviceID, portainer.ServiceResourceControl, false)
 		} else if match, _ := path.Match("/services/*", requestPath); match {
 			// Handle /services/{id} requests
@@ -511,6 +488,9 @@ func (transport *Transport) proxyNetworkRequest(request *http.Request, unversion
 
 	case "/networks":
 		return transport.rewriteOperation(request, transport.networkListOperation)
+
+	case "/networks/prune":
+		return transport.administratorOperation(request)
 	}
 
 	// Assume /networks/{id} or /networks/{id}/{action}, where {id} may contain slashes
@@ -681,27 +661,29 @@ func (transport *Transport) proxyImageRequest(request *http.Request, unversioned
 
 	switch requestPath {
 	case "/images/create":
-		return transport.replaceRegistryAuthenticationHeader(request)
+		return transport.replaceRegistryAuthenticationHeader(request, request.URL.Query().Get("fromImage"))
 	case "/images/prune":
 		return transport.administratorOperation(request)
 	default:
 		if path.Base(requestPath) == "push" && request.Method == http.MethodPost {
-			return transport.replaceRegistryAuthenticationHeader(request)
+			image := strings.TrimSuffix(strings.TrimPrefix(requestPath, "/images/"), "/push")
+
+			return transport.replaceRegistryAuthenticationHeader(request, image)
 		}
 
 		return transport.executeDockerRequest(request)
 	}
 }
 
-func (transport *Transport) replaceRegistryAuthenticationHeader(request *http.Request) (*http.Response, error) {
-	if err := transport.decorateRegistryAuthenticationHeader(request); err != nil {
+func (transport *Transport) replaceRegistryAuthenticationHeader(request *http.Request, image string) (*http.Response, error) {
+	if err := transport.decorateRegistryAuthenticationHeader(request, image); err != nil {
 		return nil, err
 	}
 
 	return transport.decorateGenericResourceCreationOperation(request, serviceObjectIdentifier, portainer.ServiceResourceControl)
 }
 
-func (transport *Transport) decorateRegistryAuthenticationHeader(request *http.Request) error {
+func (transport *Transport) decorateRegistryAuthenticationHeader(request *http.Request, image string) error {
 	accessContext, err := transport.createRegistryAccessContext(request)
 	if err != nil {
 		return err
@@ -737,7 +719,7 @@ func (transport *Transport) decorateRegistryAuthenticationHeader(request *http.R
 		return nil
 	}
 
-	authenticationHeader, err := createRegistryAuthenticationHeader(transport.dataStore, *originalHeaderData.RegistryId, accessContext)
+	authenticationHeader, err := createRegistryAuthenticationHeader(transport.dataStore, *originalHeaderData.RegistryId, image, accessContext)
 	if err != nil {
 		return err
 	}

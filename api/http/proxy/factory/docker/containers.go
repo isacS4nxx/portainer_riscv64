@@ -272,17 +272,21 @@ func containerHasBlackListedLabel(containerLabels map[string]any, labelBlackList
 func (transport *Transport) decorateContainerCreationOperation(request *http.Request, resourceIdentifierAttribute string, resourceType portainer.ResourceControlType) (*http.Response, error) {
 	type PartialContainer struct {
 		HostConfig struct {
-			Privileged  bool           `json:"Privileged"`
-			PidMode     string         `json:"PidMode"`
-			Devices     []any          `json:"Devices"`
-			Sysctls     map[string]any `json:"Sysctls"`
-			SecurityOpt []string       `json:"SecurityOpt"`
-			CapAdd      []string       `json:"CapAdd"`
-			CapDrop     []string       `json:"CapDrop"`
-			Binds       []string       `json:"Binds"`
-			VolumesFrom []string       `json:"VolumesFrom"`
-			Mounts      []PartialMount `json:"Mounts"`
-			NetworkMode string         `json:"NetworkMode"`
+			Privileged        bool           `json:"Privileged"`
+			PidMode           string         `json:"PidMode"`
+			Devices           []any          `json:"Devices"`
+			DeviceCgroupRules []string       `json:"DeviceCgroupRules"`
+			DeviceRequests    []any          `json:"DeviceRequests"`
+			Sysctls           map[string]any `json:"Sysctls"`
+			SecurityOpt       []string       `json:"SecurityOpt"`
+			MaskedPaths       []string       `json:"MaskedPaths"`
+			ReadonlyPaths     []string       `json:"ReadonlyPaths"`
+			CapAdd            []string       `json:"CapAdd"`
+			CapDrop           []string       `json:"CapDrop"`
+			Binds             []string       `json:"Binds"`
+			VolumesFrom       []string       `json:"VolumesFrom"`
+			Mounts            []PartialMount `json:"Mounts"`
+			NetworkMode       string         `json:"NetworkMode"`
 		} `json:"HostConfig"`
 		NetworkingConfig struct {
 			EndpointsConfig map[string]PartialEndpointSettings `json:"EndpointsConfig"`
@@ -328,7 +332,7 @@ func (transport *Transport) decorateContainerCreationOperation(request *http.Req
 			return forbiddenResponse, ErrPIDHostNamespaceForbidden
 		}
 
-		if !securitySettings.AllowDeviceMappingForRegularUsers && len(partialContainer.HostConfig.Devices) > 0 {
+		if !securitySettings.AllowDeviceMappingForRegularUsers && (len(partialContainer.HostConfig.Devices) > 0 || len(partialContainer.HostConfig.DeviceCgroupRules) > 0 || len(partialContainer.HostConfig.DeviceRequests) > 0) {
 			return forbiddenResponse, ErrDeviceMappingForbidden
 		}
 
@@ -336,7 +340,9 @@ func (transport *Transport) decorateContainerCreationOperation(request *http.Req
 			return forbiddenResponse, ErrSysCtlSettingsForbidden
 		}
 
-		if !securitySettings.AllowSecurityOptForRegularUsers && len(partialContainer.HostConfig.SecurityOpt) > 0 {
+		// Any MaskedPaths or ReadonlyPaths list, even an empty one, replaces the daemon's default /proc masking:
+		// it is what security-opt systempaths=unconfined compiles to
+		if !securitySettings.AllowSecurityOptForRegularUsers && (len(partialContainer.HostConfig.SecurityOpt) > 0 || partialContainer.HostConfig.MaskedPaths != nil || partialContainer.HostConfig.ReadonlyPaths != nil) {
 			return forbiddenResponse, ErrSecurityOptSettingsForbidden
 		}
 
